@@ -253,8 +253,41 @@ class SlamService extends ChangeNotifier {
         monocularSlamEuler: _monocularSlam.cameraEulerDeg,
       );
 
+  void _resetStairTransitionState() {
+    _consecutiveStairUnmatchedChecks = 0;
+    _consecutiveDestUnmatchedChecks = 0;
+    _isManualFloorTransition = false;
+    _manualTransitionLandingNode = null;
+    _pendingLandingStairLandmark = null;
+    _stairTransitionPhase = StairTransitionPhase.none;
+    _transitionTargetFloorId = null;
+    _transitionStairName = null;
+    _transitionLandingName = null;
+    _resumingGuidanceSince = null;
+  }
+
+  void _logRejectionDiagnostic({
+    required String code,
+    required String activeFloorId,
+    required String detail,
+    String? landmarkId,
+    int keypointsCount = 0,
+    bool isBlurred = false,
+    int inliers = 0,
+    int goodMatches = 0,
+    double confidence = 0.0,
+  }) {
+    final lmPart = landmarkId != null ? ' lm=$landmarkId' : '';
+    debugPrint(
+      '[SlamService] REJECTED [$code] floor=$activeFloorId$lmPart '
+      'kp=$keypointsCount blur=$isBlurred inl=$inliers good=$goodMatches '
+      'conf=${confidence.toStringAsFixed(2)} — $detail',
+    );
+  }
+
   /// Sets initial pose (e.g. from starting destination or entrance).
   void setInitialPose(UserPose pose, {bool notify = true, bool isManualStart = false}) {
+    _resetStairTransitionState();
     _currentPose = pose;
     _isManualStartPose = isManualStart;
     _hasInitialLocalizationFailed = false;
@@ -314,6 +347,9 @@ class SlamService extends ChangeNotifier {
       _lastInitialRouteMs = durationMs;
     }
     _activeRouteHint = route;
+    if (!route.crossesFloors && _stairTransitionPhase != StairTransitionPhase.none) {
+      _resetStairTransitionState();
+    }
     if (instruction != null) {
       _activeInstructionHint = instruction;
     }
@@ -919,15 +955,15 @@ class SlamService extends ChangeNotifier {
             final bothStaircasesOverlap = matchResult.isMatched &&
                 crossLm.category == 'staircase' &&
                 matchResult.matchedLandmark?.category == 'staircase';
+            final isSameFloorRouteActive =
+                _activeRouteHint != null && !_activeRouteHint!.crossesFloors;
 
-            if (bothStaircasesOverlap ||
-                (hasActiveStairContext && crossLm.category == 'staircase')) {
+            if (hasActiveStairContext &&
+                (bothStaircasesOverlap || crossLm.category == 'staircase')) {
               // Stairwell visuals share features across Floor 0 and Floor 1; never switch floors
               // solely because a staircase image matches during an active cross-floor climb.
               _pendingLandingStairLandmark = crossLm;
-              if (hasActiveStairContext) {
-                _stairTransitionPhase = StairTransitionPhase.reachedLanding;
-              }
+              _stairTransitionPhase = StairTransitionPhase.reachedLanding;
               _confidenceLevel = LocalizationConfidenceLevel.searching;
               _confidenceValue = math.min(0.45, crossFloorMatch.confidence);
               _estimatedUncertaintyMeters = 3.5;
@@ -935,6 +971,19 @@ class SlamService extends ChangeNotifier {
               _statusMessage = bothStaircasesOverlap
                   ? 'Stairwell matches multiple landings. Scan a destination-floor sign/door or confirm landing.'
                   : 'Possible ${crossLm.name} detected. Scan a corridor or room sign to confirm destination floor.';
+              const stairDetail =
+                  'Stairwell overlap / awaiting destination corridor landmark';
+              _logRejectionDiagnostic(
+                code: 'stair_guard',
+                activeFloorId: activeFloorId,
+                landmarkId: crossLm.id,
+                keypointsCount: queryExtraction.keypointsCount,
+                isBlurred: queryExtraction.isBlurred,
+                inliers: crossFloorMatch.inliers,
+                goodMatches: crossFloorMatch.goodMatches,
+                confidence: crossFloorMatch.confidence,
+                detail: stairDetail,
+              );
               _appendTrace(
                 LocalizationTraceEntry(
                   timestamp: now,
@@ -952,13 +1001,28 @@ class SlamService extends ChangeNotifier {
                   routeSegment: _activeSegmentHint,
                   displayedInstruction: _activeInstructionHint,
                   accepted: false,
-                  rejectionReason: 'Stairwell overlap / awaiting destination corridor landmark',
+                  rejectionReason: '[stair_guard] $stairDetail',
                   durationMs: _lastExtractMs! + (_lastMatchMs ?? 0),
                 ),
               );
               _previousFrameBytes = frameBytes;
               notifyListeners();
               return;
+            } else if (crossLm.category == 'staircase' &&
+                !hasActiveStairContext &&
+                isSameFloorRouteActive) {
+              _logRejectionDiagnostic(
+                code: 'wrong_floor',
+                activeFloorId: activeFloorId,
+                landmarkId: crossLm.id,
+                keypointsCount: queryExtraction.keypointsCount,
+                isBlurred: queryExtraction.isBlurred,
+                inliers: crossFloorMatch.inliers,
+                goodMatches: crossFloorMatch.goodMatches,
+                confidence: crossFloorMatch.confidence,
+                detail:
+                    'Cross-floor staircase landmark ignored on same-floor route (${crossLm.floorId})',
+              );
             } else if (crossLm.category != 'staircase' &&
                 (!hasActiveStairContext || crossLm.associatedNodeId != null) &&
                 (!matchResult.isMatched ||
@@ -982,6 +1046,19 @@ class SlamService extends ChangeNotifier {
           _confidenceValue = 0.0;
           _trackingState = 'manual_transition';
           _statusMessage = 'Camera position unavailable—manual transition active';
+          const transitionDetail =
+              'Stairwell match ignored during manual transition; awaiting corridor/room sign';
+          _logRejectionDiagnostic(
+            code: 'transition_guard',
+            activeFloorId: activeFloorId,
+            landmarkId: lm.id,
+            keypointsCount: queryExtraction.keypointsCount,
+            isBlurred: queryExtraction.isBlurred,
+            inliers: matchResult.inliers,
+            goodMatches: matchResult.goodMatches,
+            confidence: matchResult.confidence,
+            detail: transitionDetail,
+          );
           _appendTrace(
             LocalizationTraceEntry(
               timestamp: now,
@@ -996,7 +1073,7 @@ class SlamService extends ChangeNotifier {
               x: lm.x,
               y: lm.y,
               accepted: false,
-              rejectionReason: 'Stairwell match ignored during manual transition; awaiting corridor/room sign',
+              rejectionReason: '[transition_guard] $transitionDetail',
               durationMs: (_lastExtractMs ?? 0) + (_lastMatchMs ?? 0),
             ),
           );
@@ -1024,11 +1101,22 @@ class SlamService extends ChangeNotifier {
               : 9999.0;
           if (dist > 550.0 && (matchResult.confidence < 0.72 || matchResult.inliers < 22)) {
             spatialRejectReason =
-                'Spatial consistency reject (${dist.toInt()}u jump at ${(matchResult.confidence * 100).toInt()}% / ${matchResult.inliers} inliers)';
+                '[spatial_gate] Spatial consistency reject (${dist.toInt()}u jump at ${(matchResult.confidence * 100).toInt()}% / ${matchResult.inliers} inliers)';
           }
         }
 
         if (spatialRejectReason != null) {
+          _logRejectionDiagnostic(
+            code: 'spatial_gate',
+            activeFloorId: activeFloorId,
+            landmarkId: lm.id,
+            keypointsCount: queryExtraction.keypointsCount,
+            isBlurred: queryExtraction.isBlurred,
+            inliers: matchResult.inliers,
+            goodMatches: matchResult.goodMatches,
+            confidence: matchResult.confidence,
+            detail: spatialRejectReason,
+          );
           _appendTrace(
             LocalizationTraceEntry(
               timestamp: now,
@@ -1141,16 +1229,17 @@ class SlamService extends ChangeNotifier {
         notifyListeners();
         return;
       } else {
+        // Keep normal Floor 0 same-floor matching completely independent of stair-fallback failure tracking.
+        // Only increment stair unmatched counter when the user is actually in a confirmed stair/cross-floor context.
+        final hasConfirmedStairContext = isAtRouteStaircaseStep ||
+            _stairTransitionPhase.isActiveTransition ||
+            _lastConfirmedLandmark?.category == 'staircase' ||
+            (isNearStaircase && (_activeRouteHint?.crossesFloors ?? false));
+
         if (_isManualFloorTransition) {
           _consecutiveDestUnmatchedChecks++;
         } else {
-          final isStairOrSearchFailure = isAtRouteStaircaseStep ||
-              _stairTransitionPhase.isActiveTransition ||
-              _lastConfirmedLandmark?.category == 'staircase' ||
-              (_activeRouteHint?.crossesFloors ?? false) ||
-              _isManualStartPose ||
-              _initialLocalizationAttempts >= 1;
-          if (isStairOrSearchFailure) {
+          if (hasConfirmedStairContext) {
             _consecutiveStairUnmatchedChecks++;
           }
           if (matchResult.statusMessage.contains('Position uncertain')) {
@@ -1161,6 +1250,21 @@ class SlamService extends ChangeNotifier {
             _trackingState = 'blurred';
           }
         }
+        final diagCode = _isManualFloorTransition
+            ? 'transition_guard'
+            : (matchResult.rejectionCode ??
+                (hasConfirmedStairContext ? 'stair_guard' : 'low_match_score'));
+        final rawReason = matchResult.rejectionReason ?? matchResult.statusMessage;
+        _logRejectionDiagnostic(
+          code: diagCode,
+          activeFloorId: activeFloorId,
+          keypointsCount: queryExtraction.keypointsCount,
+          isBlurred: queryExtraction.isBlurred,
+          inliers: matchResult.inliers,
+          goodMatches: matchResult.goodMatches,
+          confidence: matchResult.confidence,
+          detail: rawReason,
+        );
         _appendTrace(
           LocalizationTraceEntry(
             timestamp: now,
@@ -1176,7 +1280,7 @@ class SlamService extends ChangeNotifier {
             routeSegment: _activeSegmentHint,
             displayedInstruction: _activeInstructionHint,
             accepted: false,
-            rejectionReason: matchResult.rejectionReason ?? matchResult.statusMessage,
+            rejectionReason: '[$diagCode] $rawReason',
             durationMs: (_lastExtractMs ?? 0) + (_lastMatchMs ?? 0),
           ),
         );

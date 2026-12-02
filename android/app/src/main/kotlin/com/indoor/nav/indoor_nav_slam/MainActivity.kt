@@ -45,7 +45,9 @@ class MainActivity : FlutterActivity() {
     private var isOpencvReady = false
     private var orbDetector: ORB? = null
     private var matcher: BFMatcher? = null
-    private val backgroundExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
+    // Single-threaded executor serializes all OpenCV detector/matcher/cache work so shared native
+    // ORB/BFMatcher state and cached trainMats never race or get released mid-query.
+    private val backgroundExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val landmarkDescriptorCache = java.util.concurrent.ConcurrentHashMap<String, CachedTrainLandmark>()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -84,7 +86,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        clearCachedLandmarks()
+        backgroundExecutor.execute { clearCachedLandmarks() }
         backgroundExecutor.shutdown()
         super.onDestroy()
     }
@@ -94,6 +96,38 @@ class MainActivity : FlutterActivity() {
             entry.trainMat.release()
         }
         landmarkDescriptorCache.clear()
+    }
+
+    /**
+     * Copies an Android CameraX YUV_420_888 Y-plane into a grayscale OpenCV [Mat].
+     * Some devices omit trailing stride padding on the last row so
+     * `imageBytes.size == (height - 1) * bytesPerRow + width`; guard per-row bounds
+     * so we never throw ArrayIndexOutOfBoundsException on packed or padded buffers.
+     */
+    private fun yuvPlaneToGrayMat(
+        imageBytes: ByteArray,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ): Mat {
+        val grayMat = Mat.zeros(height, width, CvType.CV_8UC1)
+        val stride = max(bytesPerRow, width)
+        if (stride == width && imageBytes.size >= width * height) {
+            grayMat.put(0, 0, imageBytes.copyOfRange(0, width * height))
+            return grayMat
+        }
+        val row = ByteArray(width)
+        for (r in 0 until height) {
+            val offset = r * stride
+            if (offset >= imageBytes.size) break
+            val copyLen = min(width, imageBytes.size - offset)
+            System.arraycopy(imageBytes, offset, row, 0, copyLen)
+            if (copyLen < width) {
+                row.fill(0, copyLen, width)
+            }
+            grayMat.put(r, 0, row)
+        }
+        return grayMat
     }
 
     private fun runDescriptorMatchWithRansac(
@@ -240,16 +274,7 @@ class MainActivity : FlutterActivity() {
 
                         var grayMat: Mat
                         if (isYuv && width > 0 && height > 0) {
-                            grayMat = Mat(height, width, CvType.CV_8UC1)
-                            if (bytesPerRow == width) {
-                                grayMat.put(0, 0, imageBytes)
-                            } else {
-                                val row = ByteArray(width)
-                                for (r in 0 until height) {
-                                    System.arraycopy(imageBytes, r * bytesPerRow, row, 0, width)
-                                    grayMat.put(r, 0, row)
-                                }
-                            }
+                            grayMat = yuvPlaneToGrayMat(imageBytes, width, height, bytesPerRow)
                         } else {
                             val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
                             if (bitmap == null) {
@@ -499,8 +524,13 @@ class MainActivity : FlutterActivity() {
                         queryMat.put(0, 0, queryDescBytes)
 
                         val hits = mutableListOf<Map<String, Any>>()
+                        var missingCacheCount = 0
                         for (id in candidateIds) {
-                            val cached = landmarkDescriptorCache[id] ?: continue
+                            val cached = landmarkDescriptorCache[id]
+                            if (cached == null) {
+                                missingCacheCount++
+                                continue
+                            }
                             if (cached.cols != queryCols) continue
                             val res = runDescriptorMatchWithRansac(
                                 queryMat = queryMat,
@@ -518,7 +548,14 @@ class MainActivity : FlutterActivity() {
 
                         queryMat.release()
                         val matchMs = ((System.nanoTime() - t0) / 1_000_000L).toInt()
-                        result.success(mapOf("results" to hits, "matchMs" to matchMs))
+                        result.success(
+                            mapOf(
+                                "results" to hits,
+                                "matchMs" to matchMs,
+                                "cacheIncomplete" to (missingCacheCount > 0),
+                                "missingCacheCount" to missingCacheCount
+                            )
+                        )
                     } catch (e: Exception) {
                         result.error("BATCH_MATCH_ERROR", e.message, null)
                     }
@@ -606,20 +643,8 @@ class MainActivity : FlutterActivity() {
                         var currGray: Mat
 
                         if (isYuv && width > 0 && height > 0) {
-                            prevGray = Mat(height, width, CvType.CV_8UC1)
-                            currGray = Mat(height, width, CvType.CV_8UC1)
-                            if (bytesPerRow == width) {
-                                prevGray.put(0, 0, prevBytes)
-                                currGray.put(0, 0, currBytes)
-                            } else {
-                                val row = ByteArray(width)
-                                for (r in 0 until height) {
-                                    System.arraycopy(prevBytes, r * bytesPerRow, row, 0, width)
-                                    prevGray.put(r, 0, row)
-                                    System.arraycopy(currBytes, r * bytesPerRow, row, 0, width)
-                                    currGray.put(r, 0, row)
-                                }
-                            }
+                            prevGray = yuvPlaneToGrayMat(prevBytes, width, height, bytesPerRow)
+                            currGray = yuvPlaneToGrayMat(currBytes, width, height, bytesPerRow)
                         } else {
                             val prevBmp = BitmapFactory.decodeByteArray(prevBytes, 0, prevBytes.size)
                             val currBmp = BitmapFactory.decodeByteArray(currBytes, 0, currBytes.size)

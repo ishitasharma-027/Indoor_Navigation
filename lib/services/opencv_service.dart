@@ -302,6 +302,12 @@ class OpenCvService {
         },
       );
       if (result == null) return null;
+      if (result['cacheIncomplete'] == true) {
+        debugPrint(
+          '[OpenCvService] Native cache incomplete (${result['missingCacheCount'] ?? '?'} missing); falling back to sequential match.',
+        );
+        return null;
+      }
       final rawList = result['results'] as List<dynamic>? ?? const [];
       final out = <String, DescriptorMatchResult>{};
       for (final item in rawList) {

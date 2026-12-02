@@ -22,6 +22,7 @@ class LandmarkMatchResult {
   final int matchMs;
   final int candidateCount;
   final String? rejectionReason;
+  final String? rejectionCode;
 
   const LandmarkMatchResult({
     required this.isMatched,
@@ -39,6 +40,7 @@ class LandmarkMatchResult {
     this.matchMs = 0,
     this.candidateCount = 0,
     this.rejectionReason,
+    this.rejectionCode,
   });
 
   factory LandmarkMatchResult.unmatched(
@@ -49,6 +51,7 @@ class LandmarkMatchResult {
     int goodMatches = 0,
     int inliers = 0,
     double confidence = 0.0,
+    String? rejectionCode,
   }) {
     return LandmarkMatchResult(
       isMatched: false,
@@ -62,6 +65,7 @@ class LandmarkMatchResult {
       matchMs: matchMs,
       candidateCount: candidateCount,
       rejectionReason: reason,
+      rejectionCode: rejectionCode,
     );
   }
 }
@@ -80,6 +84,25 @@ class VisionService {
   final OpenCvService _openCv = OpenCvService.instance;
   final Map<String, Uint8List> _decodedDescriptorCache = {};
   final Set<String> _registeredNativeIds = {};
+  Future<void>? _inFlightRegistration;
+
+  static bool _isStrongerMatch(
+    DescriptorMatchResult candidate,
+    double bestConfidence,
+    int bestInliers,
+    int bestGoodMatches,
+  ) {
+    if (candidate.confidence > bestConfidence + 0.005) return true;
+    if ((candidate.confidence - bestConfidence).abs() <= 0.005) {
+      if (candidate.inliers != bestInliers) {
+        return candidate.inliers > bestInliers;
+      }
+      if (candidate.goodMatches != bestGoodMatches) {
+        return candidate.goodMatches > bestGoodMatches;
+      }
+    }
+    return false;
+  }
 
   // Strict geometric verification thresholds
   static const int minGoodMatchesThreshold = 12;
@@ -103,30 +126,44 @@ class VisionService {
 
   /// Pre-decodes and registers landmarks in native OpenCV memory for fast single-call matching.
   Future<void> registerLandmarks(List<VisualLandmark> landmarks) async {
-    final payload = <Map<String, dynamic>>[];
-    final ids = <String>[];
-    for (final lm in landmarks) {
-      final bytes = _getTrainBytes(lm);
-      if (bytes == null) continue;
-      final pts = <double>[];
-      for (final kp in lm.keypoints) {
-        pts.add(kp.x);
-        pts.add(kp.y);
-      }
-      payload.add({
-        'id': lm.id,
-        'trainDescriptors': bytes,
-        'trainRows': lm.descriptorRows,
-        'trainCols': lm.descriptorCols,
-        if (pts.isNotEmpty) 'trainPoints': pts,
-      });
-      ids.add(lm.id);
+    final prev = _inFlightRegistration;
+    if (prev != null) {
+      await prev;
     }
-    if (payload.isEmpty) return;
-    final ok = await _openCv.registerLandmarks(payload);
-    _registeredNativeIds.clear();
-    if (ok) {
-      _registeredNativeIds.addAll(ids);
+    final Future<void> job = () async {
+      final payload = <Map<String, dynamic>>[];
+      final ids = <String>[];
+      for (final lm in landmarks) {
+        final bytes = _getTrainBytes(lm);
+        if (bytes == null) continue;
+        final pts = <double>[];
+        for (final kp in lm.keypoints) {
+          pts.add(kp.x);
+          pts.add(kp.y);
+        }
+        payload.add({
+          'id': lm.id,
+          'trainDescriptors': bytes,
+          'trainRows': lm.descriptorRows,
+          'trainCols': lm.descriptorCols,
+          if (pts.isNotEmpty) 'trainPoints': pts,
+        });
+        ids.add(lm.id);
+      }
+      if (payload.isEmpty) return;
+      final ok = await _openCv.registerLandmarks(payload);
+      _registeredNativeIds.clear();
+      if (ok) {
+        _registeredNativeIds.addAll(ids);
+      }
+    }();
+    _inFlightRegistration = job;
+    try {
+      await job;
+    } finally {
+      if (identical(_inFlightRegistration, job)) {
+        _inFlightRegistration = null;
+      }
     }
   }
 
@@ -162,7 +199,10 @@ class VisionService {
     UserPose? currentPose,
   }) async {
     if (landmarksOnFloor.isEmpty) {
-      return LandmarkMatchResult.unmatched('No reference landmarks registered on this floor.');
+      return LandmarkMatchResult.unmatched(
+        'No reference landmarks registered on this floor.',
+        rejectionCode: 'no_reference_descriptors',
+      );
     }
 
     final extractWatch = Stopwatch()..start();
@@ -201,6 +241,7 @@ class VisionService {
       return LandmarkMatchResult.unmatched(
         'No reference landmarks registered on this floor.',
         extractMs: extractMs,
+        rejectionCode: 'no_reference_descriptors',
       );
     }
 
@@ -208,12 +249,14 @@ class VisionService {
       return LandmarkMatchResult.unmatched(
         'Motion blur detected — hold camera steady to recognize landmarks.',
         extractMs: extractMs,
+        rejectionCode: 'blurred',
       );
     }
     if (!queryExtraction.isSuccess || queryExtraction.keypointsCount < 6) {
       return LandmarkMatchResult.unmatched(
         'Insufficient visual keypoints detected in camera frame (${queryExtraction.keypointsCount} found).',
         extractMs: extractMs,
+        rejectionCode: 'no_features',
       );
     }
 
@@ -229,7 +272,10 @@ class VisionService {
       });
     }
 
-    // Try fast single-call native batch matching when landmarks are registered in native OpenCV cache
+    // Wait if a native landmark registration call is mid-flight, then use batch matching when available.
+    if (_inFlightRegistration != null) {
+      await _inFlightRegistration;
+    }
     Map<String, DescriptorMatchResult>? batchResults;
     final allRegistered = sortedLandmarks.every((l) => _registeredNativeIds.contains(l.id));
     if (allRegistered) {
@@ -239,6 +285,10 @@ class VisionService {
         queryKeypoints: queryExtraction.keypoints,
         candidateIds: sortedLandmarks.map((l) => l.id).toList(),
       );
+      if (batchResults == null) {
+        // Native cache was invalidated or incomplete; drop stale IDs so we don't repeat cache misses.
+        _registeredNativeIds.clear();
+      }
     }
 
     VisualLandmark? bestLandmark;
@@ -253,10 +303,12 @@ class VisionService {
     VisualLandmark? secondBestLandmark;
     double secondHighestConfidence = 0.0;
     int secondBestInliers = 0;
+    int secondBestGoodMatches = 0;
 
     int peakRejectedInliers = 0;
     int peakRejectedGood = 0;
     double peakRejectedConfidence = 0.0;
+    int evaluatedCount = 0;
 
     final imgW = (rotationDegrees == 90 || rotationDegrees == 270)
         ? ((height != null && height > 0) ? height.toDouble() : 640.0)
@@ -265,12 +317,14 @@ class VisionService {
     for (final landmark in sortedLandmarks) {
       DescriptorMatchResult matchResult;
       if (batchResults != null) {
+        evaluatedCount++;
         final hit = batchResults[landmark.id];
         if (hit == null) continue;
         matchResult = hit;
       } else {
         final trainBytes = _getTrainBytes(landmark);
         if (trainBytes == null) continue;
+        evaluatedCount++;
         matchResult = await _openCv.matchDescriptorsWithRansac(
           queryDescriptors: queryExtraction.descriptorBytes,
           queryRows: queryExtraction.descriptorRows,
@@ -294,9 +348,15 @@ class VisionService {
           matchResult.inliers >= minInliersThreshold &&
           matchResult.inlierRatio >= minInlierRatioThreshold &&
           matchResult.confidence >= minConfidenceThreshold) {
-        if (matchResult.confidence > highestConfidence) {
+        if (_isStrongerMatch(
+          matchResult,
+          highestConfidence,
+          bestInliers,
+          bestGoodMatches,
+        )) {
           secondHighestConfidence = highestConfidence;
           secondBestInliers = bestInliers;
+          secondBestGoodMatches = bestGoodMatches;
           secondBestLandmark = bestLandmark;
 
           highestConfidence = matchResult.confidence;
@@ -323,9 +383,15 @@ class VisionService {
           if (batchResults == null && bestInliers >= 35 && highestConfidence >= 0.75) {
             break;
           }
-        } else if (matchResult.confidence > secondHighestConfidence) {
+        } else if (_isStrongerMatch(
+          matchResult,
+          secondHighestConfidence,
+          secondBestInliers,
+          secondBestGoodMatches,
+        )) {
           secondHighestConfidence = matchResult.confidence;
           secondBestInliers = matchResult.inliers;
+          secondBestGoodMatches = matchResult.goodMatches;
           secondBestLandmark = landmark;
         }
       }
@@ -336,7 +402,8 @@ class VisionService {
 
     // 3. Ambiguity Rejection:
     // Multi-angle reference images anchored at the SAME physical node/zone are reinforcing
-    // evidence, not ambiguity. Only reject when two *distinct* locations tie closely.
+    // evidence, not ambiguity. Only reject when two *distinct* locations tie closely without
+    // clear geometric dominance by the best match.
     if (bestLandmark != null && secondBestLandmark != null && secondBestInliers >= 14) {
       final sameFloor = bestLandmark.floorId == secondBestLandmark.floorId;
       final sameNode = bestLandmark.associatedNodeId != null &&
@@ -345,8 +412,12 @@ class VisionService {
       final dy = bestLandmark.y - secondBestLandmark.y;
       final closeSpatial = sameFloor && (dx * dx + dy * dy <= 60.0 * 60.0);
       final isDistinctLocation = !sameFloor || (!sameNode && !closeSpatial);
+      final clearlyDominates = (bestInliers >= secondBestInliers + 10 && bestInliers >= 25) ||
+          (bestGoodMatches >= secondBestGoodMatches + 14 && bestInliers >= secondBestInliers + 6);
 
-      if (isDistinctLocation && (secondHighestConfidence / highestConfidence) > 0.88) {
+      if (!clearlyDominates &&
+          isDistinctLocation &&
+          (secondHighestConfidence / highestConfidence) > 0.88) {
         return LandmarkMatchResult.unmatched(
           'Position uncertain: Ambiguous visual match (${bestLandmark.name} vs ${secondBestLandmark.name}). Scan surroundings for clearer signs.',
           extractMs: extractMs,
@@ -355,6 +426,7 @@ class VisionService {
           goodMatches: bestGoodMatches,
           inliers: bestInliers,
           confidence: highestConfidence,
+          rejectionCode: 'ambiguous_match',
         );
       }
     }
@@ -379,6 +451,16 @@ class VisionService {
       );
     }
 
+    if (evaluatedCount == 0) {
+      return LandmarkMatchResult.unmatched(
+        'No valid reference descriptors loaded for floor landmarks.',
+        extractMs: extractMs,
+        matchMs: matchMs,
+        candidateCount: sortedLandmarks.length,
+        rejectionCode: 'no_reference_descriptors',
+      );
+    }
+
     return LandmarkMatchResult.unmatched(
       'Scanning... No known visual landmarks recognized in current view.',
       extractMs: extractMs,
@@ -387,6 +469,7 @@ class VisionService {
       goodMatches: peakRejectedGood,
       inliers: peakRejectedInliers,
       confidence: peakRejectedConfidence,
+      rejectionCode: 'low_match_score',
     );
   }
 }

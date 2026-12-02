@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:indoor_nav_slam/models/building.dart';
 import 'package:indoor_nav_slam/models/nav_graph.dart';
+import 'package:indoor_nav_slam/models/visual_slam_state.dart';
 import 'package:indoor_nav_slam/services/a_star_router.dart';
 import 'package:indoor_nav_slam/services/building_repository.dart';
 import 'package:indoor_nav_slam/services/slam_service.dart';
@@ -34,8 +35,10 @@ void main() {
   final Map<String, Uint8List> landmarkSigById = {};
   final Map<int, List<String>> sceneMatches = {};
   final Set<int> blurredScenes = {};
+  final Set<int> emptyFeatureScenes = {};
   final Map<String, double> customConfidenceByLm = {};
   final Map<String, int> customInliersByLm = {};
+  final Map<String, int> customGoodMatchesByLm = {};
 
   double mockVoDx = 0.0;
   double mockVoDy = 0.0;
@@ -67,6 +70,18 @@ void main() {
           final args = call.arguments as Map<dynamic, dynamic>;
           final imageBytes = args['imageBytes'] as Uint8List;
           final sceneId = (imageBytes.length >= 2 && imageBytes[0] == 0xAB) ? imageBytes[1] : -1;
+          if (emptyFeatureScenes.contains(sceneId)) {
+            return <String, dynamic>{
+              'keypointsCount': 2,
+              'sampleKeypoints': <Map<String, dynamic>>[],
+              'descriptorRows': 2,
+              'descriptorCols': 32,
+              'descriptorBytes': Uint8List(2 * 32),
+              'isBlurred': false,
+              'blurScore': 110.0,
+              'meanBrightness': 120.0,
+            };
+          }
           if (blurredScenes.contains(sceneId)) {
             return <String, dynamic>{
               'keypointsCount': 3,
@@ -153,11 +168,14 @@ void main() {
           final inliersOut = matched
               ? (customInliersByLm[matchedLmId] ?? 32)
               : 0;
+          final goodOut = matched
+              ? (customGoodMatchesByLm[matchedLmId] ?? math.max(40, inliersOut + 8))
+              : 1;
           return <String, dynamic>{
-            'goodMatches': matched ? 40 : 1,
-            'totalMatches': matched ? 48 : 10,
+            'goodMatches': goodOut,
+            'totalMatches': matched ? math.max(48, goodOut + 8) : 10,
             'inliers': inliersOut,
-            'inlierRatio': matched ? (inliersOut / 40.0) : 0.0,
+            'inlierRatio': matched ? (inliersOut / goodOut).clamp(0.45, 0.95) : 0.0,
             'confidence': confOut,
             'isMatched': matched,
             'meanReprojectionError': matched ? 1.2 : 999.0,
@@ -196,8 +214,10 @@ void main() {
     slam.clearDiagnosticTrace();
     sceneMatches.clear();
     blurredScenes.clear();
+    emptyFeatureScenes.clear();
     customConfidenceByLm.clear();
     customInliersByLm.clear();
+    customGoodMatchesByLm.clear();
     mockVoDx = 0.0;
     mockVoDy = 0.0;
     mockVoTheta = 0.0;
@@ -676,6 +696,209 @@ void main() {
       expect(gt.mapUnitError, lessThan(1.0));
       expect(slam.traceLog.any((e) => e.eventType == 'ground_truth'), isTrue);
       expect(slam.traceLog.any((e) => e.eventType == 'reroute'), isTrue);
+    });
+
+    test('10. Floor 0 same-floor localization matches Floor 0 landmarks and accepts clear high-inlier winners despite tied scores', () async {
+      final f0Landmarks = verifiedLandmarks(floorId: 'floor_g');
+      final allVerified = verifiedLandmarks();
+      final entranceLm = f0Landmarks.firstWhere((l) => l.id == 'lm_F01_09');
+      final corridorLm = f0Landmarks.firstWhere((l) => l.id == 'lm_F03_02');
+      final distantRunnerUp = f0Landmarks.firstWhere((l) => l.id == 'lm_F06_02');
+
+      slam.beginInitialLocalization(notify: false);
+
+      // Step 1: Initial match on Floor 0 Main Entrance
+      sceneMatches[100] = [entranceLm.id];
+      await Future.delayed(const Duration(milliseconds: 500));
+      await slam.processCameraFrame(
+        frameBytes: _sceneBytes(100),
+        landmarksOnFloor: f0Landmarks,
+        activeFloorId: 'floor_g',
+        allBuildingLandmarks: allVerified,
+      );
+      expect(slam.confidenceLevel, equals(LocalizationConfidenceLevel.confirmed));
+      expect(slam.currentPose?.floorId, equals('floor_g'));
+      expect(slam.lastConfirmedLandmark?.id, equals(entranceLm.id));
+      expect(slam.currentPose?.x, closeTo(entranceLm.x, 0.1));
+      expect(slam.currentPose?.y, closeTo(entranceLm.y, 0.1));
+
+      // Step 2: Subsequent corridor match where true match has 58 inliers (0.81 conf)
+      // while a distant ceiling-clamped runner-up scores 0.80 conf with 18 inliers.
+      // Must confirm lm_F03_02 rather than falsely rejecting as ambiguous.
+      customConfidenceByLm[corridorLm.id] = 0.81;
+      customInliersByLm[corridorLm.id] = 58;
+      customGoodMatchesByLm[corridorLm.id] = 78;
+      customConfidenceByLm[distantRunnerUp.id] = 0.80;
+      customInliersByLm[distantRunnerUp.id] = 18;
+      customGoodMatchesByLm[distantRunnerUp.id] = 26;
+      sceneMatches[101] = [distantRunnerUp.id, corridorLm.id];
+
+      await Future.delayed(const Duration(milliseconds: 950));
+      await slam.processCameraFrame(
+        frameBytes: _sceneBytes(101),
+        landmarksOnFloor: f0Landmarks,
+        activeFloorId: 'floor_g',
+        allBuildingLandmarks: allVerified,
+      );
+      expect(slam.confidenceLevel, equals(LocalizationConfidenceLevel.confirmed));
+      expect(slam.currentPose?.floorId, equals('floor_g'));
+      expect(slam.lastConfirmedLandmark?.id, equals(corridorLm.id));
+      expect(slam.currentPose?.x, closeTo(corridorLm.x, 0.1));
+      expect(slam.currentPose?.y, closeTo(corridorLm.y, 0.1));
+    });
+
+    test('11. Stair/manual-transition state does not leak into or suppress normal Floor 0 matching', () async {
+      final f0Landmarks = verifiedLandmarks(floorId: 'floor_g');
+      final allVerified = verifiedLandmarks();
+      final receptionLm = f0Landmarks.firstWhere((l) => l.id == 'lm_F02_02');
+      final f1StairNode = graph.nodes['node_f1_stairs_downstairs']!;
+      final startDest = building.getDestinationById('dest_main_entrance')!;
+      final f0Target = building.getDestinationById('dest_bentley_lab')!;
+      final sameFloorRoute = AStarRouter.findRoute(
+        graph: graph,
+        building: building,
+        startNodeId: startDest.nodeId,
+        targetNodeId: f0Target.nodeId,
+        startName: startDest.name,
+        destName: f0Target.name,
+      );
+      expect(sameFloorRoute.crossesFloors, isFalse);
+
+      // Simulate an earlier manual stair transition on a previous trip
+      slam.confirmManualStairTransition(
+        destinationLandingNode: f1StairNode,
+        staircaseName: 'Auditorium-side Staircase',
+      );
+      expect(slam.isManualFloorTransition, isTrue);
+
+      // Starting fresh Floor 0 localization/route clears prior manual stair state
+      slam.setInitialPose(
+        UserPose(
+          x: 400.0,
+          y: 1200.0,
+          floorId: 'floor_g',
+          confidence: 0.8,
+          timestamp: DateTime.now(),
+        ),
+        isManualStart: true,
+        notify: false,
+      );
+      slam.recordRouteCalculationTiming(
+        isReroute: false,
+        durationMs: 10,
+        route: sameFloorRoute,
+      );
+      expect(slam.isManualFloorTransition, isFalse);
+      expect(slam.stairTransitionPhase, equals(StairTransitionPhase.none));
+
+      // Several unmatched frames on normal Floor 0 must NOT trigger stair fallback
+      sceneMatches[110] = const [];
+      for (int i = 0; i < 4; i++) {
+        await Future.delayed(const Duration(milliseconds: 450));
+        await slam.processCameraFrame(
+          frameBytes: _sceneBytes(110),
+          landmarksOnFloor: f0Landmarks,
+          activeFloorId: 'floor_g',
+          allBuildingLandmarks: allVerified,
+        );
+      }
+      expect(slam.consecutiveStairUnmatchedChecks, equals(0));
+      expect(slam.isPersistentStairMatchFailure, isFalse);
+      expect(slam.isManualFloorTransition, isFalse);
+
+      // A valid Floor 0 Reception match confirms Floor 0 immediately
+      sceneMatches[111] = [receptionLm.id];
+      await Future.delayed(const Duration(milliseconds: 450));
+      await slam.processCameraFrame(
+        frameBytes: _sceneBytes(111),
+        landmarksOnFloor: f0Landmarks,
+        activeFloorId: 'floor_g',
+        allBuildingLandmarks: allVerified,
+      );
+      expect(slam.confidenceLevel, equals(LocalizationConfidenceLevel.confirmed));
+      expect(slam.currentPose?.floorId, equals('floor_g'));
+      expect(slam.lastConfirmedLandmark?.id, equals(receptionLm.id));
+    });
+
+    test('12. Unmatched, blurred, zero-feature, missing-descriptor, and true ambiguous frames never fabricate pose and log rejection reasons', () async {
+      final f0Landmarks = verifiedLandmarks(floorId: 'floor_g');
+      final lmA = f0Landmarks.firstWhere((l) => l.id == 'lm_F01_09');
+      final lmB = f0Landmarks.firstWhere((l) => l.id == 'lm_F07_01');
+
+      slam.beginInitialLocalization(notify: false);
+
+      // 1) Zero/insufficient features
+      emptyFeatureScenes.add(120);
+      await Future.delayed(const Duration(milliseconds: 450));
+      await slam.processCameraFrame(
+        frameBytes: _sceneBytes(120),
+        landmarksOnFloor: f0Landmarks,
+        activeFloorId: 'floor_g',
+      );
+      expect(slam.currentPose, isNull);
+
+      // 2) Motion blur
+      blurredScenes.add(121);
+      await Future.delayed(const Duration(milliseconds: 450));
+      await slam.processCameraFrame(
+        frameBytes: _sceneBytes(121),
+        landmarksOnFloor: f0Landmarks,
+        activeFloorId: 'floor_g',
+      );
+      expect(slam.currentPose, isNull);
+
+      // 3) Low match score / unmatched corridor view
+      sceneMatches[122] = const [];
+      await Future.delayed(const Duration(milliseconds: 450));
+      await slam.processCameraFrame(
+        frameBytes: _sceneBytes(122),
+        landmarksOnFloor: f0Landmarks,
+        activeFloorId: 'floor_g',
+      );
+      expect(slam.currentPose, isNull);
+
+      // 4) True ambiguous match (two distinct locations with almost identical confidence & inliers)
+      customConfidenceByLm[lmA.id] = 0.72;
+      customInliersByLm[lmA.id] = 19;
+      customGoodMatchesByLm[lmA.id] = 28;
+      customConfidenceByLm[lmB.id] = 0.71;
+      customInliersByLm[lmB.id] = 18;
+      customGoodMatchesByLm[lmB.id] = 27;
+      sceneMatches[123] = [lmA.id, lmB.id];
+      await Future.delayed(const Duration(milliseconds: 450));
+      await slam.processCameraFrame(
+        frameBytes: _sceneBytes(123),
+        landmarksOnFloor: f0Landmarks,
+        activeFloorId: 'floor_g',
+      );
+      expect(slam.currentPose, isNull);
+
+      // 5) Missing/empty reference descriptors
+      final strippedLm = VisualLandmark(
+        id: 'lm_empty',
+        name: 'Empty Landmark',
+        x: lmA.x,
+        y: lmA.y,
+        floorId: 'floor_g',
+      );
+      await Future.delayed(const Duration(milliseconds: 450));
+      await slam.processCameraFrame(
+        frameBytes: _sceneBytes(122),
+        landmarksOnFloor: [strippedLm],
+        activeFloorId: 'floor_g',
+      );
+      expect(slam.currentPose, isNull);
+      expect(slam.confidenceLevel, isNot(equals(LocalizationConfidenceLevel.confirmed)));
+
+      final reasons = slam.traceLog
+          .where((e) => !e.accepted)
+          .map((e) => e.rejectionReason ?? '')
+          .toList();
+      expect(reasons.any((r) => r.contains('[no_features]')), isTrue);
+      expect(reasons.any((r) => r.contains('[blurred]')), isTrue);
+      expect(reasons.any((r) => r.contains('[low_match_score]')), isTrue);
+      expect(reasons.any((r) => r.contains('[ambiguous_match]')), isTrue);
+      expect(reasons.any((r) => r.contains('[no_reference_descriptors]')), isTrue);
     });
   });
 }
