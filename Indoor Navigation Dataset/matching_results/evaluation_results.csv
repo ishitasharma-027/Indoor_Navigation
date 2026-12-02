@@ -1,0 +1,12 @@
+pair_number,image_a,image_b,expected_relation,good_matches,ransac_inliers,inlier_ratio,spatial_coverage_a,spatial_coverage_b,mean_reprojection_error,median_reprojection_error
+1,processed_images/floor0/corridoor/F03_01.jpg,processed_images/floor0/corridoor/F03_02.jpg,nearby,26,11,0.4231,0.0625,0.1875,2.067,1.7437
+2,processed_images/floor0/entrance/F01_01.jpg,processed_images/floor0/entrance/F01_02.jpg,nearby,21,9,0.4286,0.3125,0.125,2.0598,1.8483
+3,processed_images/floor0/entrance/F01_09.jpg,processed_images/floor0/entrance/F01_10.jpg,same,676,666,0.9852,0.75,0.75,1.414,1.2465
+4,processed_images/floor0/entrance/F02_02.jpg,processed_images/floor0/entrance/F02_05.jpg,different,11,3,0.2727,0.125,0.0625,0.4356,0.1552
+5,processed_images/floor0/entrance/F02_04.jpg,processed_images/floor0/entrance/F02_05.jpg,same,98,87,0.8878,0.375,0.3125,1.4926,1.4316
+6,processed_images/floor0/staircase/F04_01.jpg,processed_images/floor0/staircase/F04_02.jpg,same,9,6,0.6667,0.25,0.1875,1.4476,0.2605
+7,processed_images/floor0/staircase/F04_03.jpg,processed_images/floor0/staircase/F04_04.jpg,nearby,5,4,0.8,0.1875,0.1875,0.0,0.0
+8,processed_images/floor0/staircase/F04_04.jpg,processed_images/floor0/staircase/F04_05.jpg,same,643,628,0.9767,0.5,0.5,1.1007,0.8398
+9,processed_images/floor0/rooms/F05_02.jpg,processed_images/floor0/rooms/F05_03.jpg,same,80,60,0.75,0.3125,0.4375,2.4843,2.3473
+10,processed_images/floor0/rooms/F07_01.jpg,processed_images/floor0/rooms/F08_02.jpg,different,19,8,0.4211,0.3125,0.1875,1.8339,1.9746
+11,processed_images/floor0/rooms/F08_01.jpg,processed_images/floor0/rooms/F08_02.jpg,nearby,21,8,0.381,0.25,0.25,0.7582,0.6894

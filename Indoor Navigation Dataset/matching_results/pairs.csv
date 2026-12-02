@@ -1,0 +1,12 @@
+image_a,image_b,expected_relation
+processed_images/floor0/corridoor/F03_01.jpg,processed_images/floor0/corridoor/F03_02.jpg,nearby
+processed_images/floor0/entrance/F01_01.jpg,processed_images/floor0/entrance/F01_02.jpg,nearby
+processed_images/floor0/entrance/F01_09.jpg,processed_images/floor0/entrance/F01_10.jpg,same
+processed_images/floor0/entrance/F02_02.jpg,processed_images/floor0/entrance/F02_05.jpg,different
+processed_images/floor0/entrance/F02_04.jpg,processed_images/floor0/entrance/F02_05.jpg,same
+processed_images/floor0/staircase/F04_01.jpg,processed_images/floor0/staircase/F04_02.jpg,same
+processed_images/floor0/staircase/F04_03.jpg,processed_images/floor0/staircase/F04_04.jpg,nearby
+processed_images/floor0/staircase/F04_04.jpg,processed_images/floor0/staircase/F04_05.jpg,same
+processed_images/floor0/rooms/F05_02.jpg,processed_images/floor0/rooms/F05_03.jpg,same
+processed_images/floor0/rooms/F07_01.jpg,processed_images/floor0/rooms/F08_02.jpg,different
+processed_images/floor0/rooms/F08_01.jpg,processed_images/floor0/rooms/F08_02.jpg,nearby
